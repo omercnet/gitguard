@@ -14,6 +14,7 @@ func TestLoadPrefersParameterOverEnv(t *testing.T) {
 	t.Setenv("GITHUB_PRIVATE_KEY", "env-key")
 	t.Setenv("GITHUB_PRIVATE_KEY_PARAM", "/gitguard/key")
 	t.Setenv("GITHUB_WEBHOOK_SECRET", "env-secret")
+	t.Setenv("GITHUB_API_URL", "") // GitHub Actions sets this
 
 	cfg, err := Load(context.Background(), func(_ context.Context, name string) (string, error) {
 		return "param:" + name, nil

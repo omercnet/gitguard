@@ -57,6 +57,9 @@ func NewStack(scope constructs.Construct, id string, props *awscdk.StackProps) a
 
 	code := awslambda.DockerImageCode_FromImageAsset(jsii.String(".."), &awslambda.AssetImageCodeProps{
 		Platform: awsecrassets.Platform_LINUX_ARM64(),
+		// The build context is the repo root, which contains this app's own
+		// cdk.out; without this the asset copies itself recursively.
+		Exclude: jsii.Strings("infra", ".git", ".scratch"),
 	})
 	envFor := func(role string) *map[string]*string {
 		return &map[string]*string{
