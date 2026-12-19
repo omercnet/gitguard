@@ -1,38 +1,43 @@
 package config
 
 import (
-	"os"
+	"context"
+	"errors"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestLoadConfigValidation(t *testing.T) {
-	_, err := LoadConfig()
-	// Should fail with missing env vars
-	if err == nil {
-		t.Error("Expected error when environment variables are missing")
-	}
+func TestLoadPrefersParameterOverEnv(t *testing.T) {
+	t.Setenv("GITHUB_APP_ID", "42")
+	t.Setenv("GITHUB_PRIVATE_KEY", "env-key")
+	t.Setenv("GITHUB_PRIVATE_KEY_PARAM", "/gitguard/key")
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "env-secret")
+
+	cfg, err := Load(context.Background(), func(_ context.Context, name string) (string, error) {
+		return "param:" + name, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(42), cfg.AppID)
+	assert.Equal(t, "param:/gitguard/key", cfg.PrivateKey)
+	assert.Equal(t, "env-secret", cfg.WebhookSecret)
+	assert.Equal(t, DefaultAPIURL, cfg.APIURL)
 }
 
-func TestLoadConfigWithEnvVars(t *testing.T) {
-	// Set up environment variables for successful config
-	os.Setenv("GITHUB_WEBHOOK_SECRET", "test-secret")
-	os.Setenv("GITHUB_APP_ID", "12345")
-	os.Setenv("GITHUB_PRIVATE_KEY", "test-key")
-	defer func() {
-		os.Unsetenv("GITHUB_WEBHOOK_SECRET")
-		os.Unsetenv("GITHUB_APP_ID")
-		os.Unsetenv("GITHUB_PRIVATE_KEY")
-	}()
+func TestLoadFailsWhenParameterUnreadable(t *testing.T) {
+	t.Setenv("GITHUB_APP_ID", "42")
+	t.Setenv("GITHUB_PRIVATE_KEY_PARAM", "/gitguard/key")
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "s")
 
-	cfg, err := LoadConfig()
-	if err != nil {
-		t.Errorf("Expected no error with valid env vars, got: %v", err)
-	}
-	if cfg.GetWebhookSecret() != "test-secret" {
-		t.Errorf("Expected webhook secret 'test-secret', got %s", cfg.GetWebhookSecret())
-	}
+	_, err := Load(context.Background(), func(context.Context, string) (string, error) {
+		return "", errors.New("denied")
+	})
+	require.Error(t, err)
+}
 
-	if cfg.GetAppID() != 12345 {
-		t.Errorf("Expected app ID 12345, got %d", cfg.GetAppID())
-	}
+func TestLoadRequiresAppID(t *testing.T) {
+	t.Setenv("GITHUB_APP_ID", "")
+	_, err := Load(context.Background(), nil)
+	require.Error(t, err)
 }

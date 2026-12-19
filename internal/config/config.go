@@ -1,6 +1,8 @@
+// Package config loads GitGuard settings from the environment.
 package config
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,116 +10,62 @@ import (
 )
 
 const (
-	// Environment variable names.
-	GitHubWebhookSecretFileEnv = "GITHUB_WEBHOOK_SECRET_FILE" // #nosec G101 -- This is an env var name, not a secret
-	GitHubWebhookSecretEnv     = "GITHUB_WEBHOOK_SECRET"      // #nosec G101 -- This is an env var name, not a secret
-	GitHubPrivateKeyFileEnv    = "GITHUB_PRIVATE_KEY_FILE"    // #nosec G101 -- This is an env var name, not a secret
-	GitHubPrivateKeyEnv        = "GITHUB_PRIVATE_KEY"         // #nosec G101 -- This is an env var name, not a secret
-	GitHubAppIDEnv             = "GITHUB_APP_ID"
-	PortEnv                    = "PORT"
-
-	// Default values.
-	DefaultGitHubAPIURL     = "https://api.github.com/"
-	DefaultGitHubGraphQLURL = "https://api.github.com/graphql"
-	DefaultPort             = 8080
-
-	// Error messages.
-	ErrWebhookSecretRequired = "GITHUB_WEBHOOK_SECRET is required" // #nosec G101 -- This is an error message, not a secret
-	ErrAppIDRequired         = "GITHUB_APP_ID is required"
-	ErrPrivateKeyRequired    = "either GITHUB_PRIVATE_KEY or GITHUB_PRIVATE_KEY_FILE is required"
+	DefaultAPIURL     = "https://api.github.com/"
+	DefaultGraphQLURL = "https://api.github.com/graphql"
 )
 
-// Config holds the application configuration.
+// Config holds the settings shared by the ingest and scan roles.
 type Config struct {
-	Github struct {
-		WebhookSecret string `yaml:"webhook_secret"`
-		AppID         int64  `yaml:"app_id"`
-		PrivateKey    string `yaml:"private_key"`
-		APIURL        string `yaml:"api_url"`
-		GraphQLURL    string `yaml:"graphql_url"`
-	} `yaml:"github"`
-	Server struct {
-		Port int `yaml:"port"`
-	} `yaml:"server"`
+	AppID         int64
+	PrivateKey    string
+	WebhookSecret string
+	APIURL        string
+	QueueURL      string
 }
 
-// Simple config getters for backward compatibility.
-func (c *Config) GetPort() int {
-	return c.Server.Port
-}
+// ParamGetter fetches a secret by name, e.g. from SSM Parameter Store.
+type ParamGetter func(ctx context.Context, name string) (string, error)
 
-func (c *Config) GetWebhookSecret() string {
-	return c.Github.WebhookSecret
-}
-
-func (c *Config) GetAppID() int64 {
-	return c.Github.AppID
-}
-
-func (c *Config) GetPrivateKey() string {
-	return c.Github.PrivateKey
-}
-
-func (c *Config) GetAPIURL() string {
-	return c.Github.APIURL
-}
-
-func (c *Config) GetGraphQLURL() string {
-	return c.Github.GraphQLURL
-}
-
-func LoadConfig() (*Config, error) {
-	cfg := &Config{}
-
-	// Set defaults
-	cfg.Github.APIURL = DefaultGitHubAPIURL
-	cfg.Github.GraphQLURL = DefaultGitHubGraphQLURL
-	cfg.Server.Port = DefaultPort
-
-	// Override with environment variables
-	if secret, err := getSecret(GitHubWebhookSecretFileEnv, GitHubWebhookSecretEnv); err == nil && secret != "" {
-		cfg.Github.WebhookSecret = secret
-	}
-	if key, err := getSecret(GitHubPrivateKeyFileEnv, GitHubPrivateKeyEnv); err == nil && key != "" {
-		cfg.Github.PrivateKey = key
-	}
-	if appID := os.Getenv(GitHubAppIDEnv); appID != "" {
-		if id, err := strconv.ParseInt(appID, 10, 64); err == nil {
-			cfg.Github.AppID = id
-		}
-	}
-	if port := os.Getenv(PortEnv); port != "" {
-		if p, err := strconv.Atoi(port); err == nil {
-			cfg.Server.Port = p
-		}
+// Load reads the configuration. Each secret NAME is read from the parameter
+// named by NAME_PARAM when set (production), otherwise from NAME (local runs).
+func Load(ctx context.Context, getParam ParamGetter) (*Config, error) {
+	cfg := &Config{
+		APIURL:   envOr("GITHUB_API_URL", DefaultAPIURL),
+		QueueURL: os.Getenv("QUEUE_URL"),
 	}
 
-	// Validate required fields
-	if cfg.Github.WebhookSecret == "" {
-		return nil, errors.New(ErrWebhookSecretRequired)
+	appID, err := strconv.ParseInt(os.Getenv("GITHUB_APP_ID"), 10, 64)
+	if err != nil || appID == 0 {
+		return nil, errors.New("GITHUB_APP_ID is required")
 	}
-	if cfg.Github.AppID == 0 {
-		return nil, errors.New(ErrAppIDRequired)
-	}
-	if cfg.Github.PrivateKey == "" {
-		return nil, errors.New(ErrPrivateKeyRequired)
-	}
+	cfg.AppID = appID
 
+	if cfg.PrivateKey, err = secret(ctx, getParam, "GITHUB_PRIVATE_KEY"); err != nil {
+		return nil, err
+	}
+	if cfg.WebhookSecret, err = secret(ctx, getParam, "GITHUB_WEBHOOK_SECRET"); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
-func getSecret(fileEnv, directEnv string) (string, error) {
-	// Check for file first
-	if filePath := os.Getenv(fileEnv); filePath != "" {
-		data, err := os.ReadFile(filePath)
+func secret(ctx context.Context, getParam ParamGetter, name string) (string, error) {
+	if param := os.Getenv(name + "_PARAM"); param != "" {
+		v, err := getParam(ctx, param)
 		if err != nil {
-			return "", fmt.Errorf("failed to read secret file %s: %w", filePath, err)
+			return "", fmt.Errorf("read %s from parameter %s: %w", name, param, err)
 		}
-		return string(data), nil
+		return v, nil
 	}
-	// Fall back to direct environment variable
-	if value := os.Getenv(directEnv); value != "" {
-		return value, nil
+	if v := os.Getenv(name); v != "" {
+		return v, nil
 	}
-	return "", errors.New("secret not found in file or environment variable")
+	return "", fmt.Errorf("%s or %s_PARAM is required", name, name)
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }

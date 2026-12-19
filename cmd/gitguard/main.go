@@ -1,124 +1,69 @@
+// Command gitguard runs as one of two AWS Lambda functions, picked by GITGUARD_ROLE:
+// "ingest" receives GitHub webhooks and queues jobs; "scan" runs them.
 package main
 
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
-	"time"
+	"path/filepath"
 
+	"github.com/aws/aws-lambda-go/lambda"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/omercnet/gitguard/internal/config"
-	"github.com/omercnet/gitguard/internal/handler"
+	"github.com/omercnet/gitguard/internal/ingest"
 	"github.com/omercnet/gitguard/internal/logging"
+	"github.com/omercnet/gitguard/internal/scan"
 	"github.com/palantir/go-githubapp/githubapp"
 	"github.com/rs/zerolog"
+	gitleakslog "github.com/zricethezav/gitleaks/v8/logging"
 )
 
-var (
-	// Version info - set by goreleaser.
-	version = "dev"
-	commit  = "none"
-	date    = "unknown"
-)
+// version is set at build time.
+var version = "dev"
 
 func main() {
-	logger := logging.SetupLogger()
-	printStartupInfo(logger)
-	cfg := mustLoadConfig(logger)
-	server := setupServer(cfg, logger)
-	runServer(server, cfg, logger)
-}
+	log := logging.SetupLogger()
+	gitleakslog.Logger = gitleakslog.Logger.Level(zerolog.WarnLevel)
+	ctx := context.Background()
 
-func printStartupInfo(logger zerolog.Logger) {
-	logger.Info().
-		Str("version", version).
-		Str("commit", commit).
-		Str("build_date", date).
-		Msg("GitGuard starting")
-}
-
-func mustLoadConfig(logger zerolog.Logger) *config.Config {
-	cfg, err := config.LoadConfig()
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Configuration error")
+		log.Fatal().Err(err).Msg("load AWS config")
 	}
-	logger.Info().
-		Int("port", cfg.GetPort()).
-		Int64("app_id", cfg.GetAppID()).
-		Bool("webhook_secret_set", cfg.GetWebhookSecret() != "").
-		Bool("private_key_set", cfg.GetPrivateKey() != "").
-		Msg("Configuration loaded")
-	return cfg
-}
-
-func setupServer(cfg *config.Config, logger zerolog.Logger) *http.Server {
-	cc := githubapp.NewClientCreator(
-		cfg.GetAPIURL(),
-		cfg.GetGraphQLURL(),
-		cfg.GetAppID(),
-		[]byte(cfg.GetPrivateKey()),
-		githubapp.WithClientUserAgent("gitguard/"+version),
-	)
-
-	secretHandler := &handler.SecretScanHandler{
-		ClientCreator: cc,
-	}
-	fullRepoHandler := &handler.FullRepoScanHandler{
-		ClientCreator: cc,
-	}
-	dispatcher := githubapp.NewEventDispatcher(
-		[]githubapp.EventHandler{secretHandler, fullRepoHandler},
-		cfg.GetWebhookSecret(),
-	)
-
-	mux := http.NewServeMux()
-	mux.Handle("/", dispatcher)
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-		logger.Debug().Msg("Health check requested")
-		w.WriteHeader(http.StatusOK)
-		if _, err := w.Write([]byte("OK")); err != nil {
-			logger.Error().Err(err).Msg("Failed to write health check response")
+	params := ssm.NewFromConfig(awsCfg)
+	cfg, err := config.Load(ctx, func(ctx context.Context, name string) (string, error) {
+		out, err := params.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name), WithDecryption: aws.Bool(true)})
+		if err != nil {
+			return "", fmt.Errorf("get parameter: %w", err)
 		}
+		return aws.ToString(out.Parameter.Value), nil
 	})
-
-	server := &http.Server{
-		Addr:           fmt.Sprintf(":%d", cfg.GetPort()),
-		Handler:        mux,
-		ReadTimeout:    30 * time.Second,
-		WriteTimeout:   60 * time.Second,
-		IdleTimeout:    120 * time.Second,
-		MaxHeaderBytes: 1 << 20,
+	if err != nil {
+		log.Fatal().Err(err).Msg("load config")
 	}
-	return server
-}
 
-func runServer(server *http.Server, cfg *config.Config, logger zerolog.Logger) {
-	logger.Info().Int("port", cfg.GetPort()).Msg("GitGuard server starting")
-
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	done := make(chan struct{})
-
-	go func() {
-		if err := server.ListenAndServe(); err != http.ErrServerClosed {
-			logger.Fatal().Err(err).Msg("Server failed")
+	switch role := os.Getenv("GITGUARD_ROLE"); role {
+	case "ingest":
+		if cfg.QueueURL == "" {
+			log.Fatal().Msg("QUEUE_URL is required")
 		}
-		close(done)
-	}()
-
-	<-stop
-	logger.Info().Msg("Shutdown signal received")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	if err := server.Shutdown(ctx); err != nil {
-		logger.Error().Err(err).Msg("Server shutdown failed")
-	} else {
-		logger.Info().Msg("Server shut down gracefully")
+		h := &ingest.Handler{
+			Secret:   []byte(cfg.WebhookSecret),
+			QueueURL: cfg.QueueURL,
+			SQS:      sqs.NewFromConfig(awsCfg),
+			Log:      log,
+		}
+		lambda.Start(h.Handle)
+	case "scan":
+		apps := githubapp.NewClientCreator(cfg.APIURL, config.DefaultGraphQLURL, cfg.AppID, []byte(cfg.PrivateKey),
+			githubapp.WithClientUserAgent("gitguard/"+version))
+		s := &scan.Scanner{Apps: apps, WorkDir: filepath.Join(os.TempDir(), "gitguard"), Log: log}
+		lambda.Start(s.Handle)
+	default:
+		log.Fatal().Str("role", role).Msg("GITGUARD_ROLE must be ingest or scan")
 	}
-
-	<-done
 }

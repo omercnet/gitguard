@@ -1,0 +1,126 @@
+// Command infra is the AWS CDK app that deploys GitGuard.
+//
+//	cdk deploy -c appId=<GitHub App ID>
+//
+// Before the first deploy, create two SecureString parameters:
+// <paramPrefix>/private-key (the App's PEM key) and <paramPrefix>/webhook-secret.
+package main
+
+import (
+	"os"
+
+	"github.com/aws/aws-cdk-go/awscdk/v2"
+	"github.com/aws/aws-cdk-go/awscdk/v2/awsecrassets"
+	"github.com/aws/aws-cdk-go/awscdk/v2/awsiam"
+	"github.com/aws/aws-cdk-go/awscdk/v2/awslambda"
+	"github.com/aws/aws-cdk-go/awscdk/v2/awslambdaeventsources"
+	"github.com/aws/aws-cdk-go/awscdk/v2/awslogs"
+	"github.com/aws/aws-cdk-go/awscdk/v2/awssqs"
+	"github.com/aws/constructs-go/constructs/v10"
+	"github.com/aws/jsii-runtime-go"
+)
+
+func main() {
+	defer jsii.Close()
+	app := awscdk.NewApp(nil)
+	NewStack(app, "GitGuard", &awscdk.StackProps{
+		Env: &awscdk.Environment{
+			Account: jsii.String(os.Getenv("CDK_DEFAULT_ACCOUNT")),
+			Region:  jsii.String(os.Getenv("CDK_DEFAULT_REGION")),
+		},
+	})
+	app.Synth(nil)
+}
+
+// NewStack defines the webhook ingest function, the job queue and the scan function.
+func NewStack(scope constructs.Construct, id string, props *awscdk.StackProps) awscdk.Stack {
+	stack := awscdk.NewStack(scope, &id, props)
+
+	appID := contextValue(stack, "appId", "")
+	if appID == "" {
+		panic("missing context: -c appId=<GitHub App ID>")
+	}
+	prefix := contextValue(stack, "paramPrefix", "/gitguard")
+
+	dlq := awssqs.NewQueue(stack, jsii.String("DeadLetters"), &awssqs.QueueProps{
+		Fifo:            jsii.Bool(true),
+		RetentionPeriod: awscdk.Duration_Days(jsii.Number(14)),
+		Encryption:      awssqs.QueueEncryption_SQS_MANAGED,
+	})
+	// FIFO: dedupes webhook redeliveries and runs one job per repo at a time.
+	queue := awssqs.NewQueue(stack, jsii.String("Jobs"), &awssqs.QueueProps{
+		Fifo:              jsii.Bool(true),
+		VisibilityTimeout: awscdk.Duration_Minutes(jsii.Number(16)), // > scan timeout
+		Encryption:        awssqs.QueueEncryption_SQS_MANAGED,
+		DeadLetterQueue:   &awssqs.DeadLetterQueue{Queue: dlq, MaxReceiveCount: jsii.Number(3)},
+	})
+
+	code := awslambda.DockerImageCode_FromImageAsset(jsii.String(".."), &awslambda.AssetImageCodeProps{
+		Platform: awsecrassets.Platform_LINUX_ARM64(),
+	})
+	envFor := func(role string) *map[string]*string {
+		return &map[string]*string{
+			"GITGUARD_ROLE":               jsii.String(role),
+			"GITHUB_APP_ID":               jsii.String(appID),
+			"GITHUB_PRIVATE_KEY_PARAM":    jsii.String(prefix + "/private-key"),
+			"GITHUB_WEBHOOK_SECRET_PARAM": jsii.String(prefix + "/webhook-secret"),
+			"QUEUE_URL":                   queue.QueueUrl(),
+		}
+	}
+	logs := func(name string) awslogs.ILogGroup {
+		return awslogs.NewLogGroup(stack, jsii.String(name+"Logs"), &awslogs.LogGroupProps{
+			Retention:     awslogs.RetentionDays_TWO_WEEKS,
+			RemovalPolicy: awscdk.RemovalPolicy_DESTROY,
+		})
+	}
+
+	ingest := awslambda.NewDockerImageFunction(stack, jsii.String("Ingest"), &awslambda.DockerImageFunctionProps{
+		Code:         code,
+		Architecture: awslambda.Architecture_ARM_64(),
+		MemorySize:   jsii.Number(256),
+		Timeout:      awscdk.Duration_Seconds(jsii.Number(10)),
+		Environment:  envFor("ingest"),
+		LogGroup:     logs("Ingest"),
+	})
+	queue.GrantSendMessages(ingest)
+	// Public URL: GitHub cannot sign AWS requests. The handler checks the
+	// webhook HMAC signature before doing anything.
+	url := ingest.AddFunctionUrl(&awslambda.FunctionUrlOptions{AuthType: awslambda.FunctionUrlAuthType_NONE})
+
+	scan := awslambda.NewDockerImageFunction(stack, jsii.String("Scan"), &awslambda.DockerImageFunctionProps{
+		Code:                 code,
+		Architecture:         awslambda.Architecture_ARM_64(),
+		MemorySize:           jsii.Number(3008), // the max on every account; ~1.7 vCPU
+		EphemeralStorageSize: awscdk.Size_Gibibytes(jsii.Number(10)),
+		Timeout:              awscdk.Duration_Minutes(jsii.Number(15)),
+		Environment:          envFor("scan"),
+		LogGroup:             logs("Scan"),
+	})
+	scan.AddEventSource(awslambdaeventsources.NewSqsEventSource(queue, &awslambdaeventsources.SqsEventSourceProps{
+		BatchSize: jsii.Number(1),
+		// Caps parallel clones and GitHub API use, without reserved concurrency.
+		MaxConcurrency: jsii.Number(5),
+	}))
+
+	readParams := awsiam.NewPolicyStatement(&awsiam.PolicyStatementProps{
+		Actions: jsii.Strings("ssm:GetParameter"),
+		Resources: jsii.Strings(*awscdk.Stack_Of(stack).FormatArn(&awscdk.ArnComponents{
+			Service:      jsii.String("ssm"),
+			Resource:     jsii.String("parameter"),
+			ResourceName: jsii.String(prefix[1:] + "/*"),
+		})),
+	})
+	ingest.AddToRolePolicy(readParams)
+	scan.AddToRolePolicy(readParams)
+
+	awscdk.NewCfnOutput(stack, jsii.String("WebhookUrl"), &awscdk.CfnOutputProps{Value: url.Url()})
+	awscdk.NewCfnOutput(stack, jsii.String("DeadLetterQueue"), &awscdk.CfnOutputProps{Value: dlq.QueueName()})
+	return stack
+}
+
+func contextValue(stack awscdk.Stack, key, def string) string {
+	if v, ok := stack.Node().TryGetContext(jsii.String(key)).(string); ok && v != "" {
+		return v
+	}
+	return def
+}

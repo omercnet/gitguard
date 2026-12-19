@@ -1,96 +1,58 @@
-# GitGuard 🛡️
+# GitGuard
 
-A GitHub App that scans commits for secrets using [Gitleaks](https://github.com/gitleaks/gitleaks).
+A GitHub App that scans pushed commits for secrets with [Gitleaks](https://github.com/gitleaks/gitleaks) and reports the result as a check run. It runs serverless on AWS Lambda.
 
-## Features
+## How it works
 
-- **Secret Detection**: 100+ built-in rules for API keys, tokens, passwords, and credentials
-- **GitHub Integration**: Creates check runs on commits with pass/fail status
-- **Privacy First**: Never logs or stores actual secrets, stateless operation
-- **Zero Dependencies**: Single binary with environment variable configuration
-- **Production Ready**: Structured logging, pre-commit hooks, security scanning
+```
+GitHub webhook -> ingest Lambda (Function URL) -> SQS FIFO -> scan Lambda -> check run
+```
 
-## Quick Start
+- **Ingest** verifies the webhook signature and queues one job per repository. It does no other work, so GitHub always gets a fast answer. FIFO deduplication drops webhook redeliveries.
+- **Push scans** read each new commit's diff from the GitHub API and scan only the added lines, in memory. A secret that was already in a file is not reported again when someone edits the file. If GitHub truncates a diff (very large files, 300+ files in a commit, 2048+ commits in a push), the job falls back to a bare `git clone` and `git log -p`.
+- **History scans** run once per repository when the App is installed or a repository is added. They clone the repository and scan its full history. Their check run (`gitguard/history-scan`) is `neutral`, so existing findings never block merges. Push findings (`gitguard/secret-scan`) fail the check.
+- Secret values are never logged or shown. Check runs list the rule, file, line, commit and fingerprint.
 
-1. **Environment Variables**:
+## Per-repository configuration
 
+Both files are read from the **default branch**, so a push cannot allowlist its own secret.
+
+- `.gitleaks.toml`: a standard [Gitleaks config](https://github.com/gitleaks/gitleaks#configuration). Use `[extend] useDefault = true` to keep the built-in rules.
+- `.gitleaksignore`: one fingerprint per line, copied from the check run, to ignore false positives.
+
+## Setup
+
+1. **Create a GitHub App** with these permissions: Contents (read), Checks (write), Metadata (read). Subscribe to **Push** events. Installation events are delivered automatically.
+2. **Store the App's secrets** in SSM Parameter Store as SecureString parameters:
    ```bash
-   export GITHUB_WEBHOOK_SECRET="your-webhook-secret"
-   export GITHUB_APP_ID="123456"
-   export GITHUB_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----
-   ...your private key...
-   -----END PRIVATE KEY-----"
+   aws ssm put-parameter --type SecureString --name /gitguard/private-key --value file://app.private-key.pem
+   aws ssm put-parameter --type SecureString --name /gitguard/webhook-secret --value "$WEBHOOK_SECRET"
    ```
-
-2. **Run**:
-
+3. **Deploy** (requires Docker and Node):
    ```bash
-   make all    # Build and test
-   ./gitguard  # Start server on port 8080
+   cd infra
+   npx aws-cdk@2 deploy -c appId=$GITHUB_APP_ID
    ```
+   Set the App's webhook URL to the `WebhookUrl` stack output.
+4. **Install the App** on your repositories. This starts a history scan of each one.
 
-## GitHub App Setup
+Options passed with `-c`: `appId` (required), `paramPrefix` (default `/gitguard`).
 
-Create a GitHub App with minimal permissions:
+### Continuous deployment
 
-- **Repository contents**: Read
-- **Checks**: Write  
-- **Metadata**: Read
+`.github/workflows/deploy.yml` deploys on every push to `main` through AWS OIDC once these repository variables are set: `AWS_ROLE_ARN`, `AWS_REGION`, `GITGUARD_APP_ID`.
 
-Subscribe to **Push** events and set webhook URL to your deployment.
+## Operations
 
-## Security & Privacy
-
-- **No Secret Storage**: Secrets are never logged, stored, or transmitted
-- **Minimal Permissions**: Only requires read access to changed files
-- **Stateless Design**: No database or persistent storage required
-- **In-Memory Processing**: Files scanned in memory, never written to disk
-- **Standard Compliance**: Uses official Gitleaks detection rules
+- **Cost**: at typical volumes everything fits in the AWS free tier (Lambda, SQS). Expect a few dollars a month for logs and the ECR image.
+- **Concurrency**: at most 5 scans run at once (`MaxConcurrency` on the SQS event source), which bounds GitHub API usage and parallel clones.
+- **Failures**: a failed scan marks its check run as failed and is retried. After 3 attempts the job moves to the dead-letter queue (`DeadLetterQueue` output).
+- **Limits**: a scan has 15 minutes, 3 GB of memory and 10 GB of disk. Clones are wiped before and after every job.
 
 ## Development
 
 ```bash
-make all                    # Run all checks and build
-make test                   # Run tests
-make security              # Security scanning
-make lefthook-install      # Install pre-commit hooks
-
-# Development mode with debug logging
-LOG_LEVEL=debug LOG_PRETTY=1 go run main.go
+make all     # format, test, security checks, build
+make test
+make synth   # synthesize the CDK stack
 ```
-
-## Deployment
-
-**Container**:
-
-```bash
-docker run -p 8080:8080 \
-  -e GITHUB_WEBHOOK_SECRET=... \
-  -e GITHUB_APP_ID=... \
-  -e GITHUB_PRIVATE_KEY=... \
-  ghcr.io/omercnet/gitguard:latest
-```
-
-**Environment Variables**:
-
-- `GITHUB_WEBHOOK_SECRET` - GitHub webhook secret (required)
-- `GITHUB_APP_ID` - GitHub App ID (required)  
-- `GITHUB_PRIVATE_KEY` - GitHub App private key (required)
-- `PORT` - Server port (default: 8080)
-- `LOG_LEVEL` - Log level: trace, debug, info, warn, error (default: info)
-- `LOG_PRETTY` - Pretty console output for development (optional)
-
-## How It Works
-
-1. Receives GitHub push webhook
-2. Creates "in progress" check run
-3. Fetches only changed files from the commit
-4. Scans file contents with Gitleaks engine
-5. Updates check run with results (pass/fail + summary)
-
-## License
-
-MIT License - see [LICENSE](LICENSE)
-
----
-**GitGuard** - Simple secret scanning for GitHub! 🛡️
