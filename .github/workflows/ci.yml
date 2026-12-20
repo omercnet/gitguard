@@ -8,6 +8,8 @@ on:
       - "go.sum"
       - ".github/workflows/ci.yml"
       - "Makefile"
+      - "Dockerfile"
+      - "infra/**"
 
 # Ensure that new CI runs cancel old ones on the same PR/branch
 concurrency:
@@ -92,11 +94,20 @@ jobs:
       - name: Run quality checks
         run: make quality
 
-  ko-test:
-    name: Ko Test Build
-    runs-on: ubuntu-latest
+  image-test:
+    name: Lambda Image Build
+    runs-on: ubuntu-24.04-arm
     needs: [test, lint, quality]
-    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t gitguard:ci .
+
+  infra-synth:
+    name: CDK Synth
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -104,16 +115,14 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: infra/go.mod
 
-      - name: Install Ko
-        uses: ko-build/setup-ko@v0.9
-      - name: Set version variables
+      - name: Synth
+        working-directory: infra
+        env:
+          JSII_RUNTIME_PACKAGE_CACHE: disabled
+          CDK_DEFAULT_ACCOUNT: "123456789012"
+          CDK_DEFAULT_REGION: us-east-1
         run: |
-          VERSION="main-$(git rev-parse --short HEAD)"
-          echo "VERSION=${VERSION}" >> $GITHUB_ENV
-          echo "COMMIT=$(git rev-parse HEAD)" >> $GITHUB_ENV
-          echo "DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_ENV
-      - name: Test Ko build
-        run: |
-          ko build ./cmd/gitguard --local --platform=linux/amd64 --bare
+          go vet ./...
+          npx --yes aws-cdk@2 synth -c appId=1 -q

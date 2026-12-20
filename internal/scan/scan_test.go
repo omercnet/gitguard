@@ -1,0 +1,177 @@
+package scan
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/google/go-github/v72/github"
+	"github.com/omercnet/gitguard/internal/job"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/zricethezav/gitleaks/v8/detect"
+	"github.com/zricethezav/gitleaks/v8/report"
+)
+
+// fakeToken matches gitleaks' github-pat rule. Built at runtime so this file
+// does not trip secret scanners itself.
+var fakeToken = "ghp_" + "8Kq2Lm9Xv4Rt7Wz1Np6Ys3Hb5Jc0Df2Ga8Uex"[:36]
+
+func newDetector(t *testing.T) *detect.Detector {
+	t.Helper()
+	det, err := detect.NewDetectorDefaultConfig()
+	require.NoError(t, err)
+	return det
+}
+
+func TestAddedLinesTracksNewFileLineNumbers(t *testing.T) {
+	patch := strings.Join([]string{
+		"@@ -10,4 +10,5 @@ func x() {",
+		" context10",
+		"-removed",
+		"+added11",
+		"+added12",
+		" context13",
+		"\\ No newline at end of file",
+		"@@ -40 +41,2 @@",
+		"+added41",
+		" context42",
+	}, "\n")
+
+	frags := addedLines(patch)
+	require.Len(t, frags, 2)
+	assert.Equal(t, "added11\nadded12", frags[0].Raw)
+	assert.Equal(t, 11, frags[0].StartLine)
+	assert.Equal(t, "added41", frags[1].Raw)
+	assert.Equal(t, 41, frags[1].StartLine)
+}
+
+// commitsAPI serves GET /repos/o/r/commits/{sha} from the given commits.
+func commitsAPI(t *testing.T, commits map[string]*github.RepositoryCommit) *github.Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, ok := commits[filepath.Base(r.URL.Path)]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(c)
+	}))
+	t.Cleanup(srv.Close)
+	client := github.NewClient(nil)
+	client.BaseURL, _ = url.Parse(srv.URL + "/")
+	return client
+}
+
+func TestScanCommitsAPIReportsSecretAtItsLine(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	client := commitsAPI(t, map[string]*github.RepositoryCommit{sha: {Files: []*github.CommitFile{
+		{
+			Filename: github.Ptr("deploy/app.env"), Status: github.Ptr("modified"), Changes: github.Ptr(1),
+			Patch: github.Ptr("@@ -3,2 +3,3 @@\n a=1\n+GITHUB_TOKEN=" + fakeToken + "\n b=2"),
+		},
+		{Filename: github.Ptr("old.env"), Status: github.Ptr("removed"), Changes: github.Ptr(1)},
+	}}})
+
+	det := newDetector(t)
+	complete, err := scanCommitsAPI(context.Background(), client, det,
+		job.Job{Owner: "o", Repo: "r", Commits: []string{sha}})
+	require.NoError(t, err)
+	require.True(t, complete)
+
+	findings := det.Findings()
+	require.Len(t, findings, 1)
+	assert.Equal(t, "deploy/app.env", findings[0].File)
+	assert.Equal(t, 4, findings[0].StartLine)
+	assert.Equal(t, sha, findings[0].Commit)
+}
+
+func TestScanCommitsAPIFallsBackWhenDiffMissing(t *testing.T) {
+	sha := strings.Repeat("b", 40)
+	client := commitsAPI(t, map[string]*github.RepositoryCommit{sha: {Files: []*github.CommitFile{
+		{Filename: github.Ptr("huge.sql"), Status: github.Ptr("modified"), Changes: github.Ptr(50000)},
+	}}})
+
+	complete, err := scanCommitsAPI(context.Background(), client, newDetector(t),
+		job.Job{Owner: "o", Repo: "r", Commits: []string{sha}})
+	require.NoError(t, err)
+	assert.False(t, complete)
+}
+
+// gitRepo creates a repository with one commit per content, each adding a file.
+func gitRepo(t *testing.T, contents ...string) (string, []string) {
+	t.Helper()
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- test helper
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q")
+	shas := make([]string, 0, len(contents))
+	for i, c := range contents {
+		name := fmt.Sprintf("f%d.env", i)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(c+"\n"), 0o600))
+		git("add", name)
+		git("commit", "-qm", name)
+		shas = append(shas, git("rev-parse", "HEAD"))
+	}
+	return dir, shas
+}
+
+func TestScanGitOnlyScansListedCommits(t *testing.T) {
+	dir, shas := gitRepo(t, "A="+fakeToken, "B="+fakeToken)
+
+	findings, err := scanGit(context.Background(), newDetector(t), dir,
+		logOpts(job.Job{Kind: job.Push, Commits: shas[1:]}))
+	require.NoError(t, err)
+	require.Len(t, findings, 1)
+	assert.Equal(t, shas[1], findings[0].Commit)
+
+	all, err := scanGit(context.Background(), newDetector(t), dir, logOpts(job.Job{Kind: job.Backfill}))
+	require.NoError(t, err)
+	assert.Len(t, all, 2)
+}
+
+func TestScanGitFailsOnUnknownCommit(t *testing.T) {
+	dir, _ := gitRepo(t, "A="+fakeToken)
+
+	_, err := scanGit(context.Background(), newDetector(t), dir,
+		logOpts(job.Job{Kind: job.Push, Commits: []string{strings.Repeat("c", 40)}}))
+	require.Error(t, err, "a git failure must not be reported as a clean scan")
+}
+
+func TestOutputNeverIncludesSecretValues(t *testing.T) {
+	head := strings.Repeat("d", 40)
+	findings := []report.Finding{
+		{
+			RuleID: "github-pat", File: "a.env", StartLine: 2, EndLine: 2, Commit: head,
+			Secret: fakeToken, Match: "T=" + fakeToken, Line: "T=" + fakeToken, Fingerprint: head + ":a.env:github-pat:2",
+		},
+		{RuleID: "github-pat", File: "b|c.env", StartLine: 9, EndLine: 9, Commit: strings.Repeat("e", 40)},
+	}
+
+	conclusion, out := Output(findings, head, false)
+	assert.Equal(t, "failure", conclusion)
+	require.Len(t, out.Annotations, 1, "only head-commit findings map to lines at head")
+	assert.Equal(t, "a.env", out.Annotations[0].GetPath())
+	for _, s := range []string{out.GetTitle(), out.GetSummary(), out.GetText()} {
+		assert.NotContains(t, s, fakeToken)
+	}
+	assert.Contains(t, out.GetText(), `b\|c.env`)
+
+	conclusion, out = Output(findings, head, true)
+	assert.Equal(t, "neutral", conclusion, "history findings must not block merges")
+	assert.Empty(t, out.Annotations)
+}

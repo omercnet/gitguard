@@ -81,3 +81,6 @@ go.work.sum
 # Backup files
 *~
 *.backup
+.scratch/
+infra/cdk.out/
+infra/cdk.context.json

@@ -1,4 +1,4 @@
-.PHONY: all build run test clean fmt lint tidy deps coverage quality security lefthook-install lefthook-run help
+.PHONY: all build synth test clean fmt lint tidy deps coverage quality security lefthook-install lefthook-run help
 
 ##@ Main Tasks
 
@@ -10,8 +10,8 @@ all: deps quality test security build ## Run all essential tasks (deps, quality,
 build: ## Build the gitguard binary
 	go build -o gitguard ./cmd/gitguard
 
-run: ## Run the application
-	go run ./cmd/gitguard
+synth: ## Synthesize the CDK stack (APP_ID=<GitHub App ID>)
+	cd infra && JSII_RUNTIME_PACKAGE_CACHE=disabled npx --yes aws-cdk@2 synth -c appId=$${APP_ID:-1}
 
 ##@ Testing
 
