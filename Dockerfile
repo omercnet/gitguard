@@ -1,5 +1,5 @@
 # One image for both Lambda functions; GITGUARD_ROLE picks ingest or scan.
-FROM --platform=$BUILDPLATFORM golang:1.26 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27 AS build
 ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
