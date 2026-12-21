@@ -100,6 +100,11 @@ func (s *Scanner) Run(ctx context.Context, j job.Job) error {
 
 	conclusion, output := Output(findings, j.HeadSHA, history)
 	s.complete(ctx, client, j, check.GetID(), conclusion, output, log)
+	for _, f := range findings {
+		// Location only, never the secret: feeds the findings table on the dashboard.
+		log.Info().Str("rule", f.RuleID).Str("file", f.File).Int("line", f.StartLine).
+			Str("commit", f.Commit).Msg("finding")
+	}
 	log.Info().Int("findings", len(findings)).Dur("took", time.Since(start)).Str("conclusion", conclusion).Msg("scan done")
 	return nil
 }

@@ -136,6 +136,7 @@ func NewStack(scope constructs.Construct, id string, props *awscdk.StackProps) a
 
 	awscdk.NewCfnOutput(stack, jsii.String("WebhookUrl"), &awscdk.CfnOutputProps{Value: url.Url()})
 	awscdk.NewCfnOutput(stack, jsii.String("DeadLetterQueue"), &awscdk.CfnOutputProps{Value: dlq.QueueName()})
+	newDashboard(stack, queue, dlq, ingest, scan)
 	return stack
 }
 
