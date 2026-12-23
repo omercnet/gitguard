@@ -181,6 +181,47 @@ func TestOutputNeverIncludesSecretValues(t *testing.T) {
 	assert.Empty(t, out.Annotations)
 }
 
+// A warm Lambda runs many jobs in one process; every one needs the full rules,
+// whatever the repository config looks like.
+func TestDetectorKeepsRulesAcrossJobs(t *testing.T) {
+	allowed := "ghp_" + "Zr5Tn8Wc1Qm4Vb7Xk2Lp9Jd6Fs3Hg0Ay5Ue1Ix"[:36]
+	empty := filepath.Join(t.TempDir(), "empty.toml")
+	require.NoError(t, os.WriteFile(empty, []byte("title = \"empty\"\n"), 0o600))
+	for name, toml := range map[string]string{
+		"default config": "",
+		"repo config":    "[extend]\nuseDefault = true\n",
+		"allowlist only": "[allowlist]\nregexes = ['''" + allowed + "''']\n",
+		"no rules":       "[extend]\npath = '" + empty + "'\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if toml == "" || filepath.Base(r.URL.Path) != ".gitleaks.toml" {
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(github.RepositoryContent{Type: github.Ptr("file"), Content: &toml})
+			}))
+			t.Cleanup(srv.Close)
+			client := github.NewClient(nil)
+			client.BaseURL, _ = url.Parse(srv.URL + "/")
+			s := &Scanner{WorkDir: t.TempDir()}
+
+			for i := range 5 {
+				det, err := s.detector(context.Background(), client, job.Job{Owner: "o", Repo: "r"})
+				if name == "no rules" {
+					require.ErrorContains(t, err, "no rules")
+					continue
+				}
+				require.NoError(t, err)
+				assert.Len(t, det.DetectString("GITHUB_TOKEN="+fakeToken), 1, "job %d", i+1)
+				if name == "allowlist only" {
+					assert.Empty(t, det.DetectString("GITHUB_TOKEN="+allowed), "job %d", i+1)
+				}
+			}
+		})
+	}
+}
+
 type failingApps struct{ githubapp.ClientCreator }
 
 func (failingApps) NewInstallationClient(int64) (*github.Client, error) {

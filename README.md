@@ -17,7 +17,7 @@ GitHub webhook -> ingest Lambda (Function URL) -> SQS FIFO -> scan Lambda -> che
 
 Both files are read from the **default branch**, so a push cannot allowlist its own secret.
 
-- `.gitleaks.toml`: a standard [Gitleaks config](https://github.com/gitleaks/gitleaks#configuration). Use `[extend] useDefault = true` to keep the built-in rules.
+- `.gitleaks.toml`: a standard [Gitleaks config](https://github.com/gitleaks/gitleaks#configuration). A config with no rules of its own keeps the built-in rules; one that defines rules needs `[extend] useDefault = true` to keep them too.
 - `.gitleaksignore`: one fingerprint per line, copied from the check run, to ignore false positives.
 
 ## Setup
