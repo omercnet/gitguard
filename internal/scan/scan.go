@@ -34,10 +34,15 @@ type Scanner struct {
 func (s *Scanner) Handle(ctx context.Context, ev events.SQSEvent) error {
 	for _, rec := range ev.Records {
 		var j job.Job
-		if err := json.Unmarshal([]byte(rec.Body), &j); err != nil {
-			return fmt.Errorf("decode job: %w", err)
+		err := json.Unmarshal([]byte(rec.Body), &j)
+		if err != nil {
+			err = fmt.Errorf("decode job: %w", err)
+		} else {
+			err = s.Run(ctx, j)
 		}
-		if err := s.Run(ctx, j); err != nil {
+		if err != nil {
+			// The one error log per failed job: feeds the dashboard's failed-scans table.
+			s.Log.Error().Err(err).Str("kind", string(j.Kind)).Str("repo", j.Owner+"/"+j.Repo).Msg("scan failed")
 			return err
 		}
 	}
@@ -90,7 +95,6 @@ func (s *Scanner) Run(ctx context.Context, j job.Job) error {
 	start := time.Now()
 	findings, err := s.findings(ctx, client, j)
 	if err != nil {
-		log.Error().Err(err).Msg("scan failed")
 		s.complete(ctx, client, j, check.GetID(), "failure", &github.CheckRunOutput{
 			Title:   github.Ptr("Scan failed"),
 			Summary: github.Ptr("GitGuard could not complete the scan. It will be retried."),
@@ -100,6 +104,11 @@ func (s *Scanner) Run(ctx context.Context, j job.Job) error {
 
 	conclusion, output := Output(findings, j.HeadSHA, history)
 	s.complete(ctx, client, j, check.GetID(), conclusion, output, log)
+	for _, f := range findings {
+		// Location only, never the secret: feeds the findings table on the dashboard.
+		log.Info().Str("rule", f.RuleID).Str("file", f.File).Int("line", f.StartLine).
+			Str("commit", f.Commit).Msg("finding")
+	}
 	log.Info().Int("findings", len(findings)).Dur("took", time.Since(start)).Str("conclusion", conclusion).Msg("scan done")
 	return nil
 }

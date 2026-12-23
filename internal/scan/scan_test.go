@@ -1,8 +1,10 @@
 package scan
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +15,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-lambda-go/events"
 	"github.com/google/go-github/v72/github"
 	"github.com/omercnet/gitguard/internal/job"
+	"github.com/palantir/go-githubapp/githubapp"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zricethezav/gitleaks/v8/detect"
@@ -174,4 +179,33 @@ func TestOutputNeverIncludesSecretValues(t *testing.T) {
 	conclusion, out = Output(findings, head, true)
 	assert.Equal(t, "neutral", conclusion, "history findings must not block merges")
 	assert.Empty(t, out.Annotations)
+}
+
+type failingApps struct{ githubapp.ClientCreator }
+
+func (failingApps) NewInstallationClient(int64) (*github.Client, error) {
+	return nil, errors.New("no client")
+}
+
+// The dashboard's failed-scans table reads these logs, so jobs that fail
+// before the check run exists must be logged too, exactly once.
+func TestHandleLogsEarlyFailuresOnce(t *testing.T) {
+	for name, tc := range map[string]struct{ body, repo, err string }{
+		"undecodable job":     {`{`, "/", "decode job"},
+		"client setup failed": {`{"owner":"acme","repo":"api"}`, "acme/api", "installation client"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			s := &Scanner{Apps: failingApps{}, WorkDir: filepath.Join(t.TempDir(), "work"), Log: zerolog.New(&logs)}
+
+			err := s.Handle(context.Background(), events.SQSEvent{Records: []events.SQSMessage{{Body: tc.body}}})
+			require.ErrorContains(t, err, tc.err)
+
+			var entry map[string]any
+			require.NoError(t, json.Unmarshal(logs.Bytes(), &entry), "want exactly one log line, got %q", logs.String())
+			assert.Equal(t, "error", entry["level"])
+			assert.Equal(t, tc.repo, entry["repo"])
+			assert.Contains(t, entry["error"], tc.err)
+		})
+	}
 }
