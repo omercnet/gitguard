@@ -8,7 +8,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.34.2
 	github.com/aws/aws-sdk-go-v2/service/sqs v1.55.2
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.86.2
-	github.com/google/go-github/v72 v72.0.0
+	github.com/google/go-github/v93 v93.0.0
 	github.com/palantir/go-githubapp v0.36.0
 	github.com/rs/zerolog v1.34.0
 	github.com/spf13/viper v1.19.0
