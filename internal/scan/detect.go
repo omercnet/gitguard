@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	_ "unsafe" // for go:linkname
 
 	"github.com/google/go-github/v72/github"
 	"github.com/omercnet/gitguard/internal/job"
@@ -22,6 +23,13 @@ import (
 	"github.com/zricethezav/gitleaks/v8/report"
 	"github.com/zricethezav/gitleaks/v8/sources"
 )
+
+// extendDepth is gitleaks' process-wide count of config extensions. It is never
+// reset, and at 2 gitleaks silently stops loading the default rules, so a warm
+// Lambda would scan with no rules and report every repository as clean.
+//
+//go:linkname extendDepth github.com/zricethezav/gitleaks/v8/config.extendDepth
+var extendDepth int
 
 // maxCommitFiles is the most files the commits API returns without paging.
 const maxCommitFiles = 300
@@ -46,10 +54,18 @@ func (s *Scanner) detector(ctx context.Context, client *github.Client, j job.Job
 		if err := v.Unmarshal(&vc); err != nil {
 			return nil, fmt.Errorf("parse .gitleaks.toml: %w", err)
 		}
+		// gitleaks runs no rules for a config that only allowlists: keep the defaults.
+		if len(vc.Rules) == 0 && vc.Extend.Path == "" {
+			vc.Extend.UseDefault = true
+		}
 	}
+	extendDepth = 0
 	cfg, err := vc.Translate()
 	if err != nil {
 		return nil, fmt.Errorf("gitleaks config: %w", err)
+	}
+	if len(cfg.Rules) == 0 {
+		return nil, errors.New("gitleaks config has no rules") // would pass as a clean scan
 	}
 	det := detect.NewDetector(cfg)
 
