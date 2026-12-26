@@ -18,7 +18,7 @@ jobs:
   deploy:
     # Opt-in: set the AWS_ROLE_ARN, AWS_REGION and GITGUARD_APP_ID repository variables.
     if: vars.AWS_ROLE_ARN != ''
-    runs-on: ubuntu-24.04-arm # native arm64 image build
+    runs-on: ubuntu-26.04-arm # native arm64 image build
     environment: production
     steps:
       - name: Checkout code
