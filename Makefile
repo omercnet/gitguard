@@ -8,7 +8,7 @@ all: deps quality test security build ## Run all essential tasks (deps, quality,
 ##@ Build & Run
 
 build: ## Build the gitguard binary
-	go build -o gitguard ./cmd/gitguard
+	go build -tags gore2regex -o gitguard ./cmd/gitguard
 
 synth: ## Synthesize the CDK stack (APP_ID=<GitHub App ID>)
 	cd infra && JSII_RUNTIME_PACKAGE_CACHE=disabled npx --yes aws-cdk@2 synth -c appId=$${APP_ID:-1}
@@ -16,10 +16,10 @@ synth: ## Synthesize the CDK stack (APP_ID=<GitHub App ID>)
 ##@ Testing
 
 test: ## Run tests
-	go test -v ./...
+	go test -tags gore2regex -v ./...
 
 coverage: ## Run tests with coverage
-	go test -v -coverprofile=coverage.out -covermode=atomic ./...
+	go test -tags gore2regex -v -coverprofile=coverage.out -covermode=atomic ./...
 	go tool cover -func=coverage.out | grep total | awk '{print "Coverage: " $$3}'
 
 ##@ Dependencies & Quality
@@ -56,7 +56,7 @@ tidy: ## Tidy dependencies
 security: ## Run security checks
 	@echo "Running security checks..."
 	@if command -v govulncheck >/dev/null 2>&1; then \
-		govulncheck ./...; \
+		govulncheck -tags gore2regex ./...; \
 	else \
 		echo "govulncheck not installed, install with: go install golang.org/x/vuln/cmd/govulncheck@latest"; \
 	fi

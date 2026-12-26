@@ -6,7 +6,9 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd cmd
 COPY internal internal
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /gitguard ./cmd/gitguard
+# gore2regex: gitleaks on RE2. Go's regexp is up to 10x slower and times out on
+# repos that keep rewriting large generated files.
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -tags gore2regex -trimpath -ldflags="-s -w" -o /gitguard ./cmd/gitguard
 
 FROM public.ecr.aws/lambda/provided:al2023
 # git is only used by the scan role, for clones and `git log -p`.
