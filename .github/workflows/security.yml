@@ -33,7 +33,7 @@ jobs:
 
       # Latest patch release, matching the golang:1.27 image the Lambda binary is built with.
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.27"
           check-latest: true
