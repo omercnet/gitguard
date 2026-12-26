@@ -96,7 +96,7 @@ jobs:
 
   image-test:
     name: Lambda Image Build
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     needs: [test, lint, quality]
     steps:
       - name: Checkout code
