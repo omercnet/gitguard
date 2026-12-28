@@ -157,6 +157,26 @@ func TestScanGitFailsOnUnknownCommit(t *testing.T) {
 	require.Error(t, err, "a git failure must not be reported as a clean scan")
 }
 
+// A branch can be force-pushed again before its scan runs. GitHub still serves
+// the replaced commit by hash, so it must be scanned even though a clone lacks it.
+func TestCloneRepoFetchesReplacedCommits(t *testing.T) {
+	src, shas := gitRepo(t, "A=1", "B="+fakeToken)
+	for _, args := range [][]string{
+		{"config", "uploadpack.allowAnySHA1InWant", "true"}, // as on GitHub
+		{"reset", "-q", "--hard", shas[0]},
+	} {
+		// #nosec G204 -- test helper
+		require.NoError(t, exec.CommandContext(t.Context(), "git", append([]string{"-C", src}, args...)...).Run())
+	}
+	dir := filepath.Join(t.TempDir(), "repo.git")
+
+	require.NoError(t, cloneRepo(t.Context(), "file://"+src, dir, "", shas[1:]))
+	findings, err := scanGit(t.Context(), newDetector(t), dir, logOpts(job.Job{Kind: job.Push, Commits: shas[1:]}))
+	require.NoError(t, err)
+	require.Len(t, findings, 1)
+	assert.Equal(t, shas[1], findings[0].Commit)
+}
+
 func TestOutputNeverIncludesSecretValues(t *testing.T) {
 	head := strings.Repeat("d", 40)
 	findings := []report.Finding{

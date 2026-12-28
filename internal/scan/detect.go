@@ -223,18 +223,38 @@ func (s *Scanner) clone(ctx context.Context, j job.Job) (string, error) {
 
 	dir := filepath.Join(s.WorkDir, "repo.git")
 	auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok.GetToken()))
-	// #nosec G204 -- fixed binary, no shell; the URL comes from GitHub's API.
-	cmd := exec.CommandContext(ctx, "git", "clone", "--bare", "--quiet", j.CloneURL, dir)
-	cmd.Env = append(os.Environ(),
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_CONFIG_COUNT=1",
-		"GIT_CONFIG_KEY_0=http.extraHeader",
-		"GIT_CONFIG_VALUE_0=Authorization: Basic "+auth,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("git clone: %w: %s", err, out)
+	var pushed []string
+	if j.Kind == job.Push {
+		pushed = append([]string{j.HeadSHA}, j.Commits...)
 	}
-	return dir, nil
+	return dir, cloneRepo(ctx, j.CloneURL, dir, auth, pushed)
+}
+
+// cloneRepo makes a bare clone and fetches the pushed commits by hash: a clone
+// lacks commits whose branch was force-pushed or deleted since, but GitHub
+// still serves them, so a secret in one is still exposed.
+func cloneRepo(ctx context.Context, url, dir, auth string, pushed []string) error {
+	git := func(args ...string) error {
+		// #nosec G204 -- fixed binary, no shell; the URL and hashes come from GitHub.
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Env = append(os.Environ(),
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=http.extraHeader",
+			"GIT_CONFIG_VALUE_0=Authorization: Basic "+auth,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("git: %w: %s", err, out)
+		}
+		return nil
+	}
+	if err := git("clone", "--bare", "--quiet", url, dir); err != nil {
+		return err
+	}
+	if len(pushed) == 0 {
+		return nil
+	}
+	return git(append([]string{"--git-dir=" + dir, "fetch", "--quiet", "origin"}, pushed...)...)
 }
 
 // scanGit runs gitleaks over `git log -p` of a local repository.
