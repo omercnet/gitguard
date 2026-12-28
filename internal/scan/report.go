@@ -90,7 +90,7 @@ func pushAlert(j job.Job, findings []report.Finding) string {
 		}
 		if n++; n <= maxAlertRows {
 			link := fmt.Sprintf("%s/blob/%s/%s#L%d", repoURL, f.Commit, (&url.URL{Path: f.File}).EscapedPath(), f.StartLine)
-			fmt.Fprintf(&rows, "\n• %s in <%s|%s:%d>", f.RuleID, link, alert.Escape(f.File), f.StartLine)
+			fmt.Fprintf(&rows, "\n• %s in <%s|%s:%d>", alert.Escape(f.RuleID), link, alert.Escape(f.File), f.StartLine)
 		}
 	}
 	if n == 0 {

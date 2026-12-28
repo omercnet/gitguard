@@ -172,6 +172,10 @@ func TestPushAlert(t *testing.T) {
 	assert.NotContains(t, msg, fakeToken)
 	assert.NotContains(t, msg, "g.env")
 
+	// Rule IDs come from the repository's own config.
+	custom := pushAlert(push, []report.Finding{{RuleID: "<!channel>", File: "a", StartLine: 1}})
+	assert.NotContains(t, custom, "<!channel>")
+
 	many := pushAlert(push, slices.Repeat([]report.Finding{pat}, maxAlertRows+3))
 	assert.Equal(t, maxAlertRows, strings.Count(many, "•"))
 	assert.Contains(t, many, "...and 3 more")

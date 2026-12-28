@@ -125,16 +125,18 @@ func NewStack(scope constructs.Construct, id string, props *awscdk.StackProps) a
 		MaxConcurrency: jsii.Number(5),
 	}))
 
-	readParams := awsiam.NewPolicyStatement(&awsiam.PolicyStatementProps{
-		Actions: jsii.Strings("ssm:GetParameter"),
-		Resources: jsii.Strings(*awscdk.Stack_Of(stack).FormatArn(&awscdk.ArnComponents{
-			Service:      jsii.String("ssm"),
-			Resource:     jsii.String("parameter"),
-			ResourceName: jsii.String(prefix[1:] + "/*"),
-		})),
-	})
-	ingest.AddToRolePolicy(readParams)
-	scan.AddToRolePolicy(readParams)
+	readParam := func(name string) awsiam.PolicyStatement {
+		return awsiam.NewPolicyStatement(&awsiam.PolicyStatementProps{
+			Actions: jsii.Strings("ssm:GetParameter"),
+			Resources: jsii.Strings(*stack.FormatArn(&awscdk.ArnComponents{
+				Service:      jsii.String("ssm"),
+				Resource:     jsii.String("parameter"),
+				ResourceName: jsii.String(prefix[1:] + "/" + name),
+			})),
+		})
+	}
+	ingest.AddToRolePolicy(readParam("*"))
+	scan.AddToRolePolicy(readParam("*"))
 
 	awscdk.NewCfnOutput(stack, jsii.String("WebhookUrl"), &awscdk.CfnOutputProps{Value: url.Url()})
 	awscdk.NewCfnOutput(stack, jsii.String("DeadLetterQueue"), &awscdk.CfnOutputProps{Value: dlq.QueueName()})
@@ -153,7 +155,7 @@ func NewStack(scope constructs.Construct, id string, props *awscdk.StackProps) a
 		},
 		LogGroup: logs("Alarm"),
 	})
-	alarm.AddToRolePolicy(readParams)
+	alarm.AddToRolePolicy(readParam("slack-webhook-url"))
 	newAlarms(stack, queue, dlq, ingest, alarm)
 	return stack
 }
