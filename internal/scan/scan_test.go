@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -155,6 +156,79 @@ func TestScanGitFailsOnUnknownCommit(t *testing.T) {
 	_, err := scanGit(context.Background(), newDetector(t), dir,
 		logOpts(job.Job{Kind: job.Push, Commits: []string{strings.Repeat("c", 40)}}))
 	require.Error(t, err, "a git failure must not be reported as a clean scan")
+}
+
+func TestPushAlert(t *testing.T) {
+	push := job.Job{Kind: job.Push, Owner: "acme", Repo: "api", CloneURL: "https://github.com/acme/api.git"}
+	pat := report.Finding{
+		RuleID: "jwt", File: "a <b>.env", StartLine: 2, Commit: "abc",
+		Secret: fakeToken, Match: "T=" + fakeToken, Line: "T=" + fakeToken,
+	}
+	generic := report.Finding{RuleID: "generic-api-key", File: "g.env", StartLine: 1, Commit: "abc"}
+
+	msg := pushAlert(push, []report.Finding{generic, pat})
+	assert.Contains(t, msg, "*1 potential secret(s) pushed to acme/api*")
+	assert.Contains(t, msg, "jwt in <https://github.com/acme/api/blob/abc/a%20%3Cb%3E.env#L2|a &lt;b&gt;.env:2>")
+	assert.NotContains(t, msg, fakeToken)
+	assert.NotContains(t, msg, "g.env")
+
+	many := pushAlert(push, slices.Repeat([]report.Finding{pat}, maxAlertRows+3))
+	assert.Equal(t, maxAlertRows, strings.Count(many, "•"))
+	assert.Contains(t, many, "...and 3 more")
+
+	assert.Empty(t, pushAlert(push, []report.Finding{generic}))
+	assert.Empty(t, pushAlert(job.Job{Kind: job.Backfill}, []report.Finding{pat}))
+}
+
+// fakeApps serves every installation client from one fake GitHub API.
+type fakeApps struct {
+	githubapp.ClientCreator
+	client *github.Client
+}
+
+func (a fakeApps) NewInstallationClient(int64) (*github.Client, error) { return a.client, nil }
+
+func TestRunAlertsOnPushAndSurvivesAlertFailure(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	var conclusion string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/commits/"+sha):
+			_ = json.NewEncoder(w).Encode(github.RepositoryCommit{SHA: &sha, Files: []*github.CommitFile{{
+				Filename: github.Ptr("a.env"), Status: github.Ptr("added"), Changes: github.Ptr(1),
+				Patch: github.Ptr("@@ -0,0 +1 @@\n+T=" + fakeToken),
+			}}})
+		case strings.Contains(r.URL.Path, "/check-runs"):
+			var body struct{ Conclusion string }
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			conclusion = body.Conclusion
+			_, _ = w.Write([]byte(`{"id":1}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	client := github.NewClient(nil)
+	client.BaseURL, _ = url.Parse(srv.URL + "/")
+
+	var alerts []string
+	var logs bytes.Buffer
+	s := &Scanner{
+		Apps: fakeApps{client: client}, WorkDir: filepath.Join(t.TempDir(), "work"), Log: zerolog.New(&logs),
+		Alert: func(_ context.Context, text string) error {
+			alerts = append(alerts, text)
+			return errors.New("slack is down")
+		},
+	}
+	require.NoError(t, s.Run(t.Context(), job.Job{
+		Kind: job.Push, Owner: "o", Repo: "r", CloneURL: "https://github.com/o/r.git", HeadSHA: sha, Commits: []string{sha},
+	}))
+
+	require.Len(t, alerts, 1)
+	assert.Contains(t, alerts[0], "github-pat")
+	assert.Equal(t, "failure", conclusion, "the check still reports the finding")
+	assert.Contains(t, logs.String(), "slack is down")
+	assert.NotContains(t, logs.String()+alerts[0], fakeToken)
 }
 
 func TestOutputNeverIncludesSecretValues(t *testing.T) {

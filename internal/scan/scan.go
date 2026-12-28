@@ -28,6 +28,8 @@ type Scanner struct {
 	// warm Lambda containers reuse /tmp across invocations.
 	WorkDir string
 	Log     zerolog.Logger
+	// Alert, when set, is called with a message about new secrets in a push.
+	Alert func(ctx context.Context, text string) error
 }
 
 // Handle processes SQS records. The event source uses batch size 1.
@@ -104,13 +106,24 @@ func (s *Scanner) Run(ctx context.Context, j job.Job) error {
 
 	conclusion, output := Output(findings, j.HeadSHA, history)
 	s.complete(ctx, client, j, check.GetID(), conclusion, output, log)
+	s.announce(ctx, j, findings, log)
+	log.Info().Int("findings", len(findings)).Dur("took", time.Since(start)).Str("conclusion", conclusion).Msg("scan done")
+	return nil
+}
+
+// announce logs each finding and alerts on new secrets.
+func (s *Scanner) announce(ctx context.Context, j job.Job, findings []report.Finding, log zerolog.Logger) {
 	for _, f := range findings {
 		// Location only, never the secret: feeds the findings table on the dashboard.
 		log.Info().Str("rule", f.RuleID).Str("file", f.File).Int("line", f.StartLine).
 			Str("commit", f.Commit).Msg("finding")
 	}
-	log.Info().Int("findings", len(findings)).Dur("took", time.Since(start)).Str("conclusion", conclusion).Msg("scan done")
-	return nil
+	if msg := pushAlert(j, findings); msg != "" && s.Alert != nil {
+		// The check run already reports the findings: a failed alert must not fail the scan.
+		if err := s.Alert(ctx, msg); err != nil {
+			log.Error().Err(err).Msg("alert failed")
+		}
+	}
 }
 
 func (s *Scanner) complete(ctx context.Context, client *github.Client, j job.Job, id int64,
