@@ -8,6 +8,8 @@ import (
 	"github.com/aws/jsii-runtime-go"
 )
 
+const dashboardName = "GitGuard"
+
 // newDashboard builds one CloudWatch page from the queue, function metrics and
 // the scan function's structured logs. Logs carry locations, never secret values.
 func newDashboard(stack awscdk.Stack, queue, dlq awssqs.Queue, ingest, scan awslambda.Function) {
@@ -28,7 +30,7 @@ func newDashboard(stack awscdk.Stack, queue, dlq awssqs.Queue, ingest, scan awsl
 	maxi := &awscloudwatch.MetricOptions{Statistic: jsii.String("Maximum"), Period: awscdk.Duration_Minutes(jsii.Number(5))}
 
 	awscloudwatch.NewDashboard(stack, jsii.String("Dashboard"), &awscloudwatch.DashboardProps{
-		DashboardName:   jsii.String("GitGuard"),
+		DashboardName:   jsii.String(dashboardName),
 		DefaultInterval: awscdk.Duration_Days(jsii.Number(7)),
 		Widgets: &[]*[]awscloudwatch.IWidget{
 			{

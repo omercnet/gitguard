@@ -4,6 +4,7 @@
 //
 // Before the first deploy, create two SecureString parameters:
 // <paramPrefix>/private-key (the App's PEM key) and <paramPrefix>/webhook-secret.
+// Slack alerts start once <paramPrefix>/slack-webhook-url exists too.
 package main
 
 import (
@@ -69,6 +70,7 @@ func NewStack(scope constructs.Construct, id string, props *awscdk.StackProps) a
 			"GITHUB_PRIVATE_KEY_PARAM":    jsii.String(prefix + "/private-key"),
 			"GITHUB_WEBHOOK_SECRET_PARAM": jsii.String(prefix + "/webhook-secret"),
 			"QUEUE_URL":                   queue.QueueUrl(),
+			"SLACK_WEBHOOK_URL_PARAM":     jsii.String(prefix + "/slack-webhook-url"),
 		}
 	}
 	// Control Tower (CT.CLOUDWATCH.PR.3) requires log groups encrypted with a customer managed key.
@@ -123,20 +125,38 @@ func NewStack(scope constructs.Construct, id string, props *awscdk.StackProps) a
 		MaxConcurrency: jsii.Number(5),
 	}))
 
-	readParams := awsiam.NewPolicyStatement(&awsiam.PolicyStatementProps{
-		Actions: jsii.Strings("ssm:GetParameter"),
-		Resources: jsii.Strings(*awscdk.Stack_Of(stack).FormatArn(&awscdk.ArnComponents{
-			Service:      jsii.String("ssm"),
-			Resource:     jsii.String("parameter"),
-			ResourceName: jsii.String(prefix[1:] + "/*"),
-		})),
-	})
-	ingest.AddToRolePolicy(readParams)
-	scan.AddToRolePolicy(readParams)
+	readParam := func(name string) awsiam.PolicyStatement {
+		return awsiam.NewPolicyStatement(&awsiam.PolicyStatementProps{
+			Actions: jsii.Strings("ssm:GetParameter"),
+			Resources: jsii.Strings(*stack.FormatArn(&awscdk.ArnComponents{
+				Service:      jsii.String("ssm"),
+				Resource:     jsii.String("parameter"),
+				ResourceName: jsii.String(prefix[1:] + "/" + name),
+			})),
+		})
+	}
+	ingest.AddToRolePolicy(readParam("*"))
+	scan.AddToRolePolicy(readParam("*"))
 
 	awscdk.NewCfnOutput(stack, jsii.String("WebhookUrl"), &awscdk.CfnOutputProps{Value: url.Url()})
 	awscdk.NewCfnOutput(stack, jsii.String("DeadLetterQueue"), &awscdk.CfnOutputProps{Value: dlq.QueueName()})
 	newDashboard(stack, queue, dlq, ingest, scan)
+
+	alarm := awslambda.NewDockerImageFunction(stack, jsii.String("Alarm"), &awslambda.DockerImageFunctionProps{
+		Code:         code,
+		Architecture: awslambda.Architecture_ARM_64(),
+		MemorySize:   jsii.Number(256),
+		Timeout:      awscdk.Duration_Seconds(jsii.Number(10)),
+		Environment: &map[string]*string{
+			"GITGUARD_ROLE":           jsii.String("alarm"),
+			"SLACK_WEBHOOK_URL_PARAM": jsii.String(prefix + "/slack-webhook-url"),
+			"DASHBOARD_URL": jsii.String("https://" + *stack.Region() + ".console.aws.amazon.com/cloudwatch/home?region=" +
+				*stack.Region() + "#dashboards/dashboard/" + dashboardName),
+		},
+		LogGroup: logs("Alarm"),
+	})
+	alarm.AddToRolePolicy(readParam("slack-webhook-url"))
+	newAlarms(stack, queue, dlq, ingest, alarm)
 	return stack
 }
 

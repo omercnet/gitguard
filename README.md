@@ -36,11 +36,28 @@ Both files are read from the **default branch**, so a push cannot allowlist its 
    Set the App's webhook URL to the `WebhookUrl` stack output.
 4. **Install the App** on your repositories. This starts a history scan of each one.
 
+5. **Slack alerts (optional)**: create an [incoming webhook](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/) for a private channel and store its URL, which is a secret:
+   ```bash
+   aws ssm put-parameter --type SecureString --name /gitguard/slack-webhook-url --value "$SLACK_WEBHOOK_URL"
+   ```
+   Create it before deploying, or redeploy afterwards: scan functions that are already running read it only at startup.
+
 Options passed with `-c`: `appId` (required), `paramPrefix` (default `/gitguard`).
 
 ### Continuous deployment
 
 `.github/workflows/deploy.yml` deploys on every push to `main` through AWS OIDC once these repository variables are set: `AWS_ROLE_ARN`, `AWS_REGION`, `GITGUARD_APP_ID`.
+
+## Alerts
+
+With the Slack webhook set, GitGuard posts:
+
+- **New secrets**: one message per push scan with the rule, file, line and a link, never the value. `generic-api-key` findings are mostly noise, so they only appear in the check run and on the dashboard. History scans do not alert.
+- **Health**, when a problem starts and when it clears:
+  - a scan failed all 3 attempts and is in the dead-letter queue. This clears once the queue is empty, and further lost scans do not alert again until then
+  - the oldest queued job is over 2 hours old
+  - no scan has finished for 6 hours
+  - the webhook endpoint returned a server error, so a push may not have been scanned
 
 ## Operations
 
